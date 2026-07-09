@@ -38,7 +38,7 @@ from gxipy.gxwrapper import GxFrameBuffer, gx_dq_buf, gx_q_buf
 
 # ------------------------- 可调参数 -------------------------
 TARGET_MODELS = ("MER2-301-125U3C", "MER-301-125U3C")
-EXPOSURE_TIME_US = 4500.0        # 曝光时间(微秒)
+EXPOSURE_TIME_US = 5000.0        # 曝光时间(微秒)
 GAIN_DB = 24.0                   # 增益(dB)
 GET_IMAGE_TIMEOUT_MS = 1000      # 取图超时(毫秒)
 ACQ_BUFFER_NUM = 15              # 采集缓冲区数量，参考 Galaxy Viewer
@@ -48,7 +48,7 @@ TEST_FRAME_COUNT = 60000          # 测试轮数
 TRIGGER_INTERVAL_SEC = 0.0      # 每轮软触发间隔，需大于曝光+读出时间
 CSV_FILE = "dual_camera_sync_results.csv"
 ACQUIRE_METHOD = "raw_dq"        # get_image: 兼容路径；raw_dq: 底层 SDK buffer 元数据路径
-CAPTURE_MODE = "soft_trigger"    # soft_trigger: 软触发测试；continuous: 连续采集软配对测试
+CAPTURE_MODE = "continuous"    # soft_trigger: 软触发测试；continuous: 连续采集软配对测试
 # ----------------------------------------------------------
 
 

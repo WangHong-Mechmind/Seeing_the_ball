@@ -29,14 +29,28 @@ import cv2
 import numpy as np
 import gxipy as gx
 
-# ======================== 可调参数 ========================
+# ======================== 相机固定硬件参数（曝光/增益/采集） ========================
 TARGET_MODELS = ("MER2-301-125U3C", "MER-301-125U3C")
 
-EXPOSURE_TIME_US = 4500.0
-GAIN_DB = 24.0
+EXPOSURE_TIME_US = 5000.0
+GAIN_DB = 23.0
 GET_IMAGE_TIMEOUT_MS = 1000
 ACQ_BUFFER_NUM = 5
 TARGET_FPS = 60.0
+
+# ======================== 两台相机独立白平衡参数 ========================
+# MER2-301-125U3C（水星二代）白平衡系数
+WB_MER2_R = 1.9414
+WB_MER2_G = 1.00000
+WB_MER2_B = 2.2109
+
+# MER-301-125U3C（水星一代）白平衡系数
+WB_MER_R = 2.00000
+WB_MER_G = 1.00000
+WB_MER_B = 2.1094
+
+# ======================== MER2专用软件亮度（仅后处理，不改硬件曝光增益） ========================
+MER2_BRIGHTNESS_VALUE = 45   # 范围 -150~150，10~20 为轻微提亮
 
 STEREO_RESULT_NPZ = "stereo_extrinsics_bdb5.npz"
 WINDOW_NAME = "Stereo Blue Ball Measurement"
@@ -57,6 +71,7 @@ class CameraState:
     sn: str
     camera: object
     color: bool = False
+    software_brightness: int = 0
     camera_matrix: Optional[np.ndarray] = None
     dist_coeffs: Optional[np.ndarray] = None
 
@@ -68,12 +83,30 @@ class DetectionState:
 
 # ======================== 相机通用与同步 ========================
 def try_set(feature_setter, value, name):
+    """设置相机参数，失败打印警告但不中断程序。"""
     try:
         feature_setter(value)
     except Exception as exc:
         print("[WARN] 设置 %s=%s 失败: %s" % (name, value, exc))
 
-def configure_camera(camera):
+def set_custom_wb(camera, r_coeff, g_coeff, b_coeff):
+    """关闭自动白平衡，并写入手动 RGB 三色平衡系数。"""
+    try_set(camera.BalanceWhiteAuto.set, gx.GxAutoEntry.OFF, "BalanceWhiteAuto")
+
+    try_set(camera.BalanceRatioSelector.set, gx.GxBalanceRatioSelectorEntry.GREEN,
+            "BalanceRatioSelector.GREEN")
+    try_set(camera.BalanceRatio.set, g_coeff, "BalanceRatio.GREEN")
+
+    try_set(camera.BalanceRatioSelector.set, gx.GxBalanceRatioSelectorEntry.RED,
+            "BalanceRatioSelector.RED")
+    try_set(camera.BalanceRatio.set, r_coeff, "BalanceRatio.RED")
+
+    try_set(camera.BalanceRatioSelector.set, gx.GxBalanceRatioSelectorEntry.BLUE,
+            "BalanceRatioSelector.BLUE")
+    try_set(camera.BalanceRatio.set, b_coeff, "BalanceRatio.BLUE")
+
+
+def configure_camera(camera, model_name):
     try_set(camera.AcquisitionMode.set, gx.GxAcquisitionModeEntry.CONTINUOUS, "AcquisitionMode")
     try_set(camera.TriggerMode.set, gx.GxSwitchEntry.ON, "TriggerMode")
     try_set(camera.TriggerSource.set, gx.GxTriggerSourceEntry.SOFTWARE, "TriggerSource")
@@ -82,6 +115,15 @@ def configure_camera(camera):
     try_set(camera.ExposureTime.set, EXPOSURE_TIME_US, "ExposureTime")
     try_set(camera.Gain.set, GAIN_DB, "Gain")
     try_set(camera.data_stream[0].set_acquisition_buffer_number, ACQ_BUFFER_NUM, "AcquisitionBufferNumber")
+
+    if model_name.startswith("MER2"):
+        set_custom_wb(camera, WB_MER2_R, WB_MER2_G, WB_MER2_B)
+        print("[INFO] %s 白平衡 R:%.4f G:%.4f B:%.4f，软件亮度 %+d" % (
+            model_name, WB_MER2_R, WB_MER2_G, WB_MER2_B, MER2_BRIGHTNESS_VALUE))
+    else:
+        set_custom_wb(camera, WB_MER_R, WB_MER_G, WB_MER_B)
+        print("[INFO] %s 白平衡 R:%.4f G:%.4f B:%.4f，软件亮度不调整" % (
+            model_name, WB_MER_R, WB_MER_G, WB_MER_B))
 
 def is_color_camera(cam):
     try:
@@ -98,6 +140,14 @@ def raw_to_bgr(raw_image, color):
         return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR) if arr is not None else None
     return raw_image.get_numpy_array()
 
+
+def apply_software_brightness(image, brightness):
+    """仅对显示/后续视觉处理结果做软件亮度偏移，不改相机硬件曝光和增益。"""
+    if image is None or brightness == 0:
+        return image
+    adjusted = image.astype(np.int16) + int(brightness)
+    return np.clip(adjusted, 0, 255).astype(np.uint8)
+
 def list_u3v_devices(device_manager):
     dev_num, dev_info_list = device_manager.update_device_list_ex(gx.GxTLClassList.TL_TYPE_U3V)
     return dev_info_list or []
@@ -113,12 +163,14 @@ def open_target_cameras(device_manager):
         sn = info.get("sn")
         used_sns.add(sn)
         cam = device_manager.open_device_by_sn(sn)
-        opened.append(CameraState(model_prefix, info.get("model_name"), sn, cam, is_color_camera(cam)))
+        model_name = info.get("model_name")
+        software_brightness = MER2_BRIGHTNESS_VALUE if (model_name or "").startswith("MER2") else 0
+        opened.append(CameraState(model_prefix, model_name, sn, cam, is_color_camera(cam), software_brightness))
     return opened
 
 def start_cameras(camera_states):
     for s in camera_states:
-        configure_camera(s.camera)
+        configure_camera(s.camera, s.model or s.name)
     for s in camera_states:
         s.camera.stream_on()
         try: s.camera.data_stream[0].flush_queue()
@@ -331,6 +383,8 @@ def run_measurement(camera_states, args, params):
             if img_l is None or img_r is None:
                 if is_stop_key(poll_key()): break
                 continue
+            img_l = apply_software_brightness(img_l, left_st.software_brightness)
+            img_r = apply_software_brightness(img_r, right_st.software_brightness)
 
             # 1. 立体校正
             rect_l = cv2.remap(img_l, left_map1, left_map2, cv2.INTER_LINEAR)

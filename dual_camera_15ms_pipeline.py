@@ -27,12 +27,28 @@ import numpy as np
 from gxipy.gxwrapper import GxFrameBuffer, gx_dq_buf, gx_q_buf
 
 
-# ------------------------- 可调参数 -------------------------
+# ======================== 相机固定硬件参数（曝光/增益/采集） ========================
 TARGET_MODELS = ("MER2-301-125U3C", "MER-301-125U3C")
 EXPOSURE_TIME_US = 5000.0
-GAIN_DB = 24.0
+GAIN_DB = 23.0
 GET_IMAGE_TIMEOUT_MS = 1000
-ACQ_BUFFER_NUM = 15
+ACQ_BUFFER_NUM = 5
+
+# ======================== 两台相机独立白平衡参数 ========================
+# MER2-301-125U3C（水星二代）白平衡系数
+WB_MER2_R = 1.9414
+WB_MER2_G = 1.00000
+WB_MER2_B = 2.2109
+
+# MER-301-125U3C（水星一代）白平衡系数
+WB_MER_R = 2.00000
+WB_MER_G = 1.00000
+WB_MER_B = 2.1094
+
+# ======================== MER2专用软件亮度（仅后处理，不改硬件曝光增益） ========================
+MER2_BRIGHTNESS_VALUE = 45   # 范围 -150~150，10~20 为轻微提亮
+
+# ------------------------- 流水线/传输可调参数 -------------------------
 STREAM_TRANSFER_SIZE = 1048576
 STREAM_TRANSFER_URB = 64
 PERIOD_SEC = 1.0 / 60.0
@@ -53,6 +69,7 @@ class CameraState:
     model: str
     sn: str
     camera: object
+    software_brightness: int = 0
 
 
 @dataclass
@@ -113,6 +130,7 @@ def parse_args():
 
 
 def try_set(feature_setter, value, name):
+    """设置相机参数，失败打印警告但不中断程序。"""
     try:
         feature_setter(value)
     except Exception as exc:  # noqa: BLE001
@@ -127,7 +145,25 @@ def try_set_feature(owner, feature_name, value):
     try_set(feature.set, value, feature_name)
 
 
-def configure_camera(camera):
+def set_custom_wb(camera, r_coeff, g_coeff, b_coeff):
+    """关闭自动白平衡，并写入手动 RGB 三色平衡系数。"""
+    try_set(camera.BalanceWhiteAuto.set, gx.GxAutoEntry.OFF, "BalanceWhiteAuto")
+
+    try_set(camera.BalanceRatioSelector.set, gx.GxBalanceRatioSelectorEntry.GREEN,
+        "BalanceRatioSelector.GREEN")
+    try_set(camera.BalanceRatio.set, g_coeff, "BalanceRatio.GREEN")
+
+    try_set(camera.BalanceRatioSelector.set, gx.GxBalanceRatioSelectorEntry.RED,
+        "BalanceRatioSelector.RED")
+    try_set(camera.BalanceRatio.set, r_coeff, "BalanceRatio.RED")
+
+    try_set(camera.BalanceRatioSelector.set, gx.GxBalanceRatioSelectorEntry.BLUE,
+        "BalanceRatioSelector.BLUE")
+    try_set(camera.BalanceRatio.set, b_coeff, "BalanceRatio.BLUE")
+
+
+def configure_camera(camera, model_name):
+    """配置硬件采集参数、白平衡和按型号区分的软件亮度参数。"""
     try_set(camera.AcquisitionMode.set, gx.GxAcquisitionModeEntry.CONTINUOUS, "AcquisitionMode")
     try_set(camera.DeviceLinkThroughputLimitMode.set, gx.GxSwitchEntry.OFF,
             "DeviceLinkThroughputLimitMode")
@@ -141,6 +177,15 @@ def configure_camera(camera):
     try_set(camera.Gain.set, GAIN_DB, "Gain")
     try_set(camera.data_stream[0].set_acquisition_buffer_number, ACQ_BUFFER_NUM,
             "AcquisitionBufferNumber")
+
+    if model_name.startswith("MER2"):
+        set_custom_wb(camera, WB_MER2_R, WB_MER2_G, WB_MER2_B)
+        print("[INFO] %s 白平衡 R:%.4f G:%.4f B:%.4f，软件亮度 %+d" % (
+            model_name, WB_MER2_R, WB_MER2_G, WB_MER2_B, MER2_BRIGHTNESS_VALUE))
+    else:
+        set_custom_wb(camera, WB_MER_R, WB_MER_G, WB_MER_B)
+        print("[INFO] %s 白平衡 R:%.4f G:%.4f B:%.4f，软件亮度不调整" % (
+            model_name, WB_MER_R, WB_MER_G, WB_MER_B))
 
     stream = camera.data_stream[0]
     try_set_feature(stream, "StreamBufferHandlingMode", gx.GxDSStreamBufferHandlingModeEntry.OLDEST_FIRST)
@@ -178,13 +223,14 @@ def open_target_cameras(device_manager):
         sn = info.get("sn")
         print("打开相机: target=%s  model=%s  sn=%s" % (model_prefix, model_name, sn))
         camera = device_manager.open_device_by_sn(sn)
-        opened.append(CameraState(model_prefix, model_name, sn, camera))
+        software_brightness = MER2_BRIGHTNESS_VALUE if (model_name or "").startswith("MER2") else 0
+        opened.append(CameraState(model_prefix, model_name, sn, camera, software_brightness))
     return opened
 
 
 def start_cameras(camera_states):
     for state in camera_states:
-        configure_camera(state.camera)
+        configure_camera(state.camera, state.model or state.name)
     for state in camera_states:
         state.camera.stream_on()
         try:
@@ -263,6 +309,7 @@ def camera_worker(state, start_barrier, result_queue, stop_event, frame_count, a
     trigger_software = camera.TriggerSoftware
     success_status = gx.GxFrameStatusList.SUCCESS
     device_handle = get_device_handle(camera) if acquire_method == "raw_dq" else None
+    software_brightness = state.software_brightness
 
     for index in range(frame_count):
         if stop_event.is_set():
@@ -284,11 +331,13 @@ def camera_worker(state, start_barrier, result_queue, stop_event, frame_count, a
             received_ns = time.perf_counter_ns()
             result_queue.put((camera_name, index, ok, trigger_ns, received_ns,
                               frame_id, timestamp, width, height, error,
-                              pixel_format, image_source, buffer_ptr, buffer_device))
+                              pixel_format, image_source, buffer_ptr, buffer_device,
+                              software_brightness))
         except Exception as exc:  # noqa: BLE001
             received_ns = time.perf_counter_ns()
             result_queue.put((camera_name, index, False, trigger_ns, received_ns,
-                              None, None, None, None, str(exc), None, None, None, None))
+                              None, None, None, None, str(exc), None, None, None, None,
+                              software_brightness))
 
 
 def collect_iteration_results(result_queue, index, camera_names):
@@ -363,7 +412,7 @@ def get_tracking_roi(width, height, center, roi_size):
     return x1, y1, x2, y2, True
 
 
-def bayer_rg8_to_fast_rgb(image_source, width, height, scale, roi_rect=None):
+def bayer_rg8_to_fast_rgb(image_source, width, height, scale, roi_rect=None, brightness=0):
     image_size = width * height
     if isinstance(image_source, (bytes, bytearray, memoryview)):
         raw = np.frombuffer(image_source, dtype=np.uint8, count=image_size).reshape(height, width)
@@ -391,13 +440,17 @@ def bayer_rg8_to_fast_rgb(image_source, width, height, scale, roi_rect=None):
     blue = raw[1::2, 1::2]
     rgb = np.dstack((red, green, blue))
 
+    if brightness:
+        rgb = np.clip(rgb.astype(np.int16) + int(brightness), 0, 255).astype(np.uint8)
+
     if scale < 1.0:
         rgb = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     return rgb, origin_x, origin_y
 
 
 def detect_blue_circle_from_bayer(image_source, width, height, scale, min_area,
-                                  min_circularity, track_state=None, roi_size=BLUE_ROI_SIZE):
+                                  min_circularity, track_state=None, roi_size=BLUE_ROI_SIZE,
+                                  brightness=0):
     if image_source is None or width is None or height is None:
         return {"found": False, "count": 0, "cx": "", "cy": "", "radius": "", "area": "", "circularity": "", "roi_used": False}
 
@@ -408,7 +461,8 @@ def detect_blue_circle_from_bayer(image_source, width, height, scale, min_area,
         if roi_used:
             roi_rect = (x1, y1, x2, y2)
 
-    rgb, origin_x, origin_y = bayer_rg8_to_fast_rgb(image_source, int(width), int(height), scale, roi_rect)
+    rgb, origin_x, origin_y = bayer_rg8_to_fast_rgb(
+        image_source, int(width), int(height), scale, roi_rect, brightness)
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
 
     # 蓝色阈值：适合常见蓝色物体；后续可按现场光照调整。
@@ -467,6 +521,10 @@ def release_frame_buffer(result):
         gx_q_buf(buffer_device, buffer_ptr)
 
 
+def get_result_brightness(result):
+    return result[14] if result is not None and len(result) > 14 else 0
+
+
 def detect_blue_pair(left, right, detect_blue_circle, blue_scale, blue_min_area,
                      blue_min_circularity, blue_states, blue_roi_size):
     blue_results = []
@@ -478,7 +536,8 @@ def detect_blue_pair(left, right, detect_blue_circle, blue_scale, blue_min_area,
             else:
                 blue_results.append(detect_blue_circle_from_bayer(
                     result[11], result[7], result[8], blue_scale, blue_min_area,
-                    blue_min_circularity, blue_states[state_index], blue_roi_size))
+                        blue_min_circularity, blue_states[state_index], blue_roi_size,
+                        get_result_brightness(result)))
     else:
         blue_results = [
             {"found": "", "count": "", "cx": "", "cy": "", "radius": "", "area": "", "circularity": "", "roi_used": ""},
