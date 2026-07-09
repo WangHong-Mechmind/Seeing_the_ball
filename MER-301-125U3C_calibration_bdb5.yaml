@@ -1,0 +1,23 @@
+%YAML 1.2
+---
+camera_matrix: !!opencv-matrix
+   rows: 3
+   cols: 3
+   dt: d
+   data: [ 1474.5214968045052, 0., 1039.0588928221034, 0.,
+       1476.6483764320869, 765.12150047251305, 0., 0., 1. ]
+dist_coeffs: !!opencv-matrix
+   rows: 1
+   cols: 5
+   dt: d
+   data: [ -0.11535963444590093, 0.083734651097692306,
+       0.001278496762324134, 0.001459312093828979, 0.091483836210270009 ]
+rms: 2.5276522117165214
+mean_reprojection_error: 0.16184427578766303
+image_width: 2048
+image_height: 1536
+board_rows: 5
+board_logical_cols: 8
+dots_per_row: 4
+spacing_mm: 20.
+sample_count: 79
