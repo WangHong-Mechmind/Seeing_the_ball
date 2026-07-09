@@ -56,10 +56,12 @@ TEST_FRAME_COUNT = 1000
 ACQUIRE_METHOD = "raw_dq"       # raw_dq 或 get_image
 ACQ_CSV_FILE = "dual_camera_60hz_acquisition.csv"
 PROC_CSV_FILE = "dual_camera_60hz_processing.csv"
-BLUE_SCALE = 0.5                 # 在半分辨率伪 RGB 基础上继续缩放，越小越快
-BLUE_MIN_AREA = 80.0             # 缩放后图像中的最小蓝色区域面积
-BLUE_MIN_CIRCULARITY = 0.55      # 4*pi*area/perimeter^2
-BLUE_ROI_SIZE = 400              # 上一帧中心周围的 ROI 边长；跟丢后下一帧回到全图
+YELLOW_SCALE = 0.5               # 在半分辨率伪 RGB 基础上继续缩放，越小越快
+YELLOW_MIN_AREA = 80.0           # 缩放后图像中的最小黄色区域面积
+YELLOW_MIN_CIRCULARITY = 0.55    # 4*pi*area/perimeter^2
+YELLOW_ROI_SIZE = 400            # 上一帧中心周围的 ROI 边长；跟丢后下一帧回到全图
+TARGET_YELLOW_LOWER = (18, 80, 80)
+TARGET_YELLOW_UPPER = (40, 255, 255)
 # ----------------------------------------------------------
 
 
@@ -73,7 +75,7 @@ class CameraState:
 
 
 @dataclass
-class BlueTrackState:
+class YellowTrackState:
     center: tuple[float, float] | None = None
 
 
@@ -87,16 +89,21 @@ def parse_args():
                         help="取图方法，默认 %(default)s")
     parser.add_argument("--process-sleep-ms", type=float, default=0.0,
                         help="示例处理额外 sleep 时间，用于模拟算法耗时，默认 %(default)s")
-    parser.add_argument("--detect-blue-circle", action="store_true",
-                        help="在处理线程中执行快速蓝色圆形检测；会让采集线程复制 Bayer8 原始图像给处理线程")
-    parser.add_argument("--blue-scale", type=float, default=BLUE_SCALE,
-                        help="蓝色检测缩放比例，基于半分辨率伪 RGB，默认 %(default)s")
-    parser.add_argument("--blue-min-area", type=float, default=BLUE_MIN_AREA,
-                        help="蓝色圆形最小面积，作用于缩放后图像，默认 %(default)s")
-    parser.add_argument("--blue-min-circularity", type=float, default=BLUE_MIN_CIRCULARITY,
-                        help="蓝色圆形最小圆度，默认 %(default)s")
-    parser.add_argument("--blue-roi-size", type=int, default=BLUE_ROI_SIZE,
-                        help="蓝色圆形跟踪 ROI 边长；检测失败后下一帧全图检测，默认 %(default)s")
+    parser.add_argument("--detect-yellow-circle", "--detect-blue-circle", dest="detect_yellow_circle",
+                        action="store_true",
+                        help="执行快速黄色圆形检测；--detect-blue-circle 为兼容旧命令的别名")
+    parser.add_argument("--yellow-scale", "--blue-scale", dest="yellow_scale", type=float,
+                        default=YELLOW_SCALE,
+                        help="黄色检测缩放比例，基于半分辨率伪 RGB，默认 %(default)s")
+    parser.add_argument("--yellow-min-area", "--blue-min-area", dest="yellow_min_area", type=float,
+                        default=YELLOW_MIN_AREA,
+                        help="黄色圆形最小面积，作用于缩放后图像，默认 %(default)s")
+    parser.add_argument("--yellow-min-circularity", "--blue-min-circularity", dest="yellow_min_circularity",
+                        type=float, default=YELLOW_MIN_CIRCULARITY,
+                        help="黄色圆形最小圆度，默认 %(default)s")
+    parser.add_argument("--yellow-roi-size", "--blue-roi-size", dest="yellow_roi_size", type=int,
+                        default=YELLOW_ROI_SIZE,
+                        help="黄色圆形跟踪 ROI 边长；检测失败后下一帧全图检测，默认 %(default)s")
     parser.add_argument("--queue-size", type=int, default=16,
                         help="处理队列最大长度，默认 %(default)s；满了会丢弃该周期处理任务但仍记录采集")
     parser.add_argument("--acq-csv", default=ACQ_CSV_FILE,
@@ -117,14 +124,14 @@ def parse_args():
         parser.error("--queue-size 必须大于 0")
     if args.progress_every < 0:
         parser.error("--progress-every 不能小于 0")
-    if not (0 < args.blue_scale <= 1.0):
-        parser.error("--blue-scale 必须在 (0, 1] 范围内")
-    if args.blue_min_area <= 0:
-        parser.error("--blue-min-area 必须大于 0")
-    if args.blue_min_circularity <= 0:
-        parser.error("--blue-min-circularity 必须大于 0")
-    if args.blue_roi_size <= 0:
-        parser.error("--blue-roi-size 必须大于 0")
+    if not (0 < args.yellow_scale <= 1.0):
+        parser.error("--yellow-scale 必须在 (0, 1] 范围内")
+    if args.yellow_min_area <= 0:
+        parser.error("--yellow-min-area 必须大于 0")
+    if args.yellow_min_circularity <= 0:
+        parser.error("--yellow-min-circularity 必须大于 0")
+    if args.yellow_roi_size <= 0:
+        parser.error("--yellow-roi-size 必须大于 0")
 
     return args
 
@@ -369,7 +376,7 @@ def signed_delta_ms(left_ns, right_ns):
     return (left_ns - right_ns) / 1_000_000.0
 
 
-def empty_blue_result(enabled=False):
+def empty_yellow_result(enabled=False):
     if enabled:
         return {"found": False, "count": 0, "cx": "", "cy": "", "radius": "", "area": "", "circularity": "", "roi_used": False}
     return {"found": "", "count": "", "cx": "", "cy": "", "radius": "", "area": "", "circularity": "", "roi_used": ""}
@@ -448,9 +455,9 @@ def bayer_rg8_to_fast_rgb(image_source, width, height, scale, roi_rect=None, bri
     return rgb, origin_x, origin_y
 
 
-def detect_blue_circle_from_bayer(image_source, width, height, scale, min_area,
-                                  min_circularity, track_state=None, roi_size=BLUE_ROI_SIZE,
-                                  brightness=0):
+def detect_yellow_circle_from_bayer(image_source, width, height, scale, min_area,
+                                    min_circularity, track_state=None, roi_size=YELLOW_ROI_SIZE,
+                                    brightness=0):
     if image_source is None or width is None or height is None:
         return {"found": False, "count": 0, "cx": "", "cy": "", "radius": "", "area": "", "circularity": "", "roi_used": False}
 
@@ -465,8 +472,8 @@ def detect_blue_circle_from_bayer(image_source, width, height, scale, min_area,
         image_source, int(width), int(height), scale, roi_rect, brightness)
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
 
-    # 蓝色阈值：适合常见蓝色物体；后续可按现场光照调整。
-    mask = cv2.inRange(hsv, (90, 50, 30), (135, 255, 255))
+    # 黄色阈值：适合常见黄色物体；后续可按现场光照调整。
+    mask = cv2.inRange(hsv, TARGET_YELLOW_LOWER, TARGET_YELLOW_UPPER)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
@@ -525,48 +532,48 @@ def get_result_brightness(result):
     return result[14] if result is not None and len(result) > 14 else 0
 
 
-def detect_blue_pair(left, right, detect_blue_circle, blue_scale, blue_min_area,
-                     blue_min_circularity, blue_states, blue_roi_size):
-    blue_results = []
-    if detect_blue_circle:
+def detect_yellow_pair(left, right, detect_yellow_circle, yellow_scale, yellow_min_area,
+                       yellow_min_circularity, yellow_states, yellow_roi_size):
+    yellow_results = []
+    if detect_yellow_circle:
         for state_index, result in enumerate((left, right)):
             if result is None or not result[2]:
-                blue_states[state_index].center = None
-                blue_results.append({"found": False, "count": 0, "cx": "", "cy": "", "radius": "", "area": "", "circularity": "", "roi_used": False})
+                yellow_states[state_index].center = None
+                yellow_results.append({"found": False, "count": 0, "cx": "", "cy": "", "radius": "", "area": "", "circularity": "", "roi_used": False})
             else:
-                blue_results.append(detect_blue_circle_from_bayer(
-                    result[11], result[7], result[8], blue_scale, blue_min_area,
-                        blue_min_circularity, blue_states[state_index], blue_roi_size,
+                yellow_results.append(detect_yellow_circle_from_bayer(
+                    result[11], result[7], result[8], yellow_scale, yellow_min_area,
+                        yellow_min_circularity, yellow_states[state_index], yellow_roi_size,
                         get_result_brightness(result)))
     else:
-        blue_results = [
+        yellow_results = [
             {"found": "", "count": "", "cx": "", "cy": "", "radius": "", "area": "", "circularity": "", "roi_used": ""},
             {"found": "", "count": "", "cx": "", "cy": "", "radius": "", "area": "", "circularity": "", "roi_used": ""},
         ]
-    return blue_results
+    return yellow_results
 
 
-def calculate_placeholder_position(blue_left, blue_right):
-    if not (blue_left.get("found") and blue_right.get("found")):
+def calculate_placeholder_position(yellow_left, yellow_right):
+    if not (yellow_left.get("found") and yellow_right.get("found")):
         return "", "", "", ""
 
-    disparity = float(blue_left["cx"]) - float(blue_right["cx"])
-    center_y = (float(blue_left["cy"]) + float(blue_right["cy"])) * 0.5
-    average_radius = (float(blue_left["radius"]) + float(blue_right["radius"])) * 0.5
+    disparity = float(yellow_left["cx"]) - float(yellow_right["cx"])
+    center_y = (float(yellow_left["cy"]) + float(yellow_right["cy"])) * 0.5
+    average_radius = (float(yellow_left["radius"]) + float(yellow_right["radius"])) * 0.5
     return disparity, center_y, average_radius, "placeholder_only"
 
 
-def process_pair(packet, process_sleep_ms, detect_blue_circle, blue_scale, blue_min_area,
-                 blue_min_circularity, blue_states, blue_roi_size):
+def process_pair(packet, process_sleep_ms, detect_yellow_circle, yellow_scale, yellow_min_area,
+                 yellow_min_circularity, yellow_states, yellow_roi_size):
     process_start_ns = time.perf_counter_ns()
     left = packet["results"][0]
     right = packet["results"][1]
     image_stage_start_ns = process_start_ns
-    blue_results = [empty_blue_result(detect_blue_circle), empty_blue_result(detect_blue_circle)]
+    yellow_results = [empty_yellow_result(detect_yellow_circle), empty_yellow_result(detect_yellow_circle)]
     try:
-        blue_results = detect_blue_pair(
-            left, right, detect_blue_circle, blue_scale, blue_min_area,
-            blue_min_circularity, blue_states, blue_roi_size)
+        yellow_results = detect_yellow_pair(
+            left, right, detect_yellow_circle, yellow_scale, yellow_min_area,
+            yellow_min_circularity, yellow_states, yellow_roi_size)
     finally:
         release_frame_buffer(left)
         release_frame_buffer(right)
@@ -595,7 +602,7 @@ def process_pair(packet, process_sleep_ms, detect_blue_circle, blue_scale, blue_
         sync_score = max(0.0, 1.0 - receive_delta / 15.0)
 
     disparity_px, center_y_px, average_radius_px, position_note = calculate_placeholder_position(
-        blue_results[0], blue_results[1])
+        yellow_results[0], yellow_results[1])
 
     process_end_ns = time.perf_counter_ns()
     return {
@@ -611,8 +618,8 @@ def process_pair(packet, process_sleep_ms, detect_blue_circle, blue_scale, blue_
         "process_ms": (process_end_ns - process_start_ns) / 1_000_000.0,
         "pipeline_total_ms": (process_end_ns - packet["cycle_start_ns"]) / 1_000_000.0,
         "backlog_at_enqueue": packet["backlog_at_enqueue"],
-        "blue_left": blue_results[0],
-        "blue_right": blue_results[1],
+        "yellow_left": yellow_results[0],
+        "yellow_right": yellow_results[1],
         "position_disparity_px": disparity_px,
         "position_center_y_px": center_y_px,
         "position_average_radius_px": average_radius_px,
@@ -621,22 +628,22 @@ def process_pair(packet, process_sleep_ms, detect_blue_circle, blue_scale, blue_
 
 
 def processing_worker(process_queue, stop_event, process_sleep_ms, process_rows,
-                      detect_blue_circle, blue_scale, blue_min_area, blue_min_circularity, blue_roi_size):
-    blue_states = [BlueTrackState(), BlueTrackState()]
+                      detect_yellow_circle, yellow_scale, yellow_min_area, yellow_min_circularity, yellow_roi_size):
+    yellow_states = [YellowTrackState(), YellowTrackState()]
     while not stop_event.is_set() or not process_queue.empty():
         try:
             packet = process_queue.get(timeout=0.1)
         except queue.Empty:
             continue
         process_rows.append(process_pair(
-            packet, process_sleep_ms, detect_blue_circle, blue_scale, blue_min_area,
-            blue_min_circularity, blue_states, blue_roi_size))
+            packet, process_sleep_ms, detect_yellow_circle, yellow_scale, yellow_min_area,
+            yellow_min_circularity, yellow_states, yellow_roi_size))
         process_queue.task_done()
 
 
 def run_pipeline(camera_states, frame_count, period_sec, acquire_method,
                  process_sleep_ms, queue_size, progress_every,
-                 detect_blue_circle, blue_scale, blue_min_area, blue_min_circularity, blue_roi_size):
+                 detect_yellow_circle, yellow_scale, yellow_min_area, yellow_min_circularity, yellow_roi_size):
     camera_names = [state.name for state in camera_states]
     camera_index = {name: index for index, name in enumerate(camera_names)}
     start_barrier = threading.Barrier(len(camera_states) + 1)
@@ -650,7 +657,7 @@ def run_pipeline(camera_states, frame_count, period_sec, acquire_method,
     for state in camera_states:
         thread = threading.Thread(
             target=camera_worker,
-            args=(state, start_barrier, result_queue, stop_event, frame_count, acquire_method, detect_blue_circle),
+            args=(state, start_barrier, result_queue, stop_event, frame_count, acquire_method, detect_yellow_circle),
             daemon=True,
         )
         thread.start()
@@ -659,7 +666,7 @@ def run_pipeline(camera_states, frame_count, period_sec, acquire_method,
     process_thread = threading.Thread(
         target=processing_worker,
         args=(process_queue, process_stop_event, process_sleep_ms, process_rows,
-              detect_blue_circle, blue_scale, blue_min_area, blue_min_circularity, blue_roi_size),
+              detect_yellow_circle, yellow_scale, yellow_min_area, yellow_min_circularity, yellow_roi_size),
         daemon=True,
     )
     process_thread.start()
@@ -842,14 +849,14 @@ def write_processing_csv(path, rows, camera_names):
         ]
         for name in camera_names:
             header.extend([
-                "%s_blue_found" % name,
-                "%s_blue_roi_used" % name,
-                "%s_blue_count" % name,
-                "%s_blue_cx" % name,
-                "%s_blue_cy" % name,
-                "%s_blue_radius" % name,
-                "%s_blue_area" % name,
-                "%s_blue_circularity" % name,
+                "%s_yellow_found" % name,
+                "%s_yellow_roi_used" % name,
+                "%s_yellow_count" % name,
+                "%s_yellow_cx" % name,
+                "%s_yellow_cy" % name,
+                "%s_yellow_radius" % name,
+                "%s_yellow_area" % name,
+                "%s_yellow_circularity" % name,
             ])
         writer.writerow(header)
         for row in rows:
@@ -871,17 +878,17 @@ def write_processing_csv(path, rows, camera_names):
                 row["position_average_radius_px"],
                 row["position_note"],
             ]
-            for side in ("blue_left", "blue_right"):
-                blue = row[side]
+            for side in ("yellow_left", "yellow_right"):
+                yellow = row[side]
                 output.extend([
-                    blue["found"],
-                    blue["roi_used"],
-                    blue["count"],
-                    blue["cx"],
-                    blue["cy"],
-                    blue["radius"],
-                    blue["area"],
-                    blue["circularity"],
+                    yellow["found"],
+                    yellow["roi_used"],
+                    yellow["count"],
+                    yellow["cx"],
+                    yellow["cy"],
+                    yellow["radius"],
+                    yellow["area"],
+                    yellow["circularity"],
                 ])
             writer.writerow(output)
 
@@ -897,12 +904,12 @@ def main():
         print("\n开始 60Hz 流水线测试：周期 %.3f ms，周期数 %d，曝光 %.1f us，取图方法 %s" % (
             args.period * 1000.0, args.frames, EXPOSURE_TIME_US, args.method))
         print("采集线程负责软触发和收图；处理线程异步处理上一周期。")
-        if args.detect_blue_circle:
-            print("已启用蓝色圆形检测：blue_scale=%.3f min_area=%.1f min_circularity=%.2f roi=%dx%d" % (
-                args.blue_scale, args.blue_min_area, args.blue_min_circularity,
-                args.blue_roi_size, args.blue_roi_size))
+        if args.detect_yellow_circle:
+            print("已启用黄色圆形检测：yellow_scale=%.3f min_area=%.1f min_circularity=%.2f roi=%dx%d" % (
+                args.yellow_scale, args.yellow_min_area, args.yellow_min_circularity,
+                args.yellow_roi_size, args.yellow_roi_size))
         else:
-            print("未启用蓝色圆形检测，仅处理元数据。")
+            print("未启用黄色圆形检测，仅处理元数据。")
         print("")
 
         acquisition_rows, process_rows, stats = run_pipeline(
@@ -913,11 +920,11 @@ def main():
             args.process_sleep_ms,
             args.queue_size,
             args.progress_every,
-            args.detect_blue_circle,
-            args.blue_scale,
-            args.blue_min_area,
-            args.blue_min_circularity,
-            args.blue_roi_size,
+            args.detect_yellow_circle,
+            args.yellow_scale,
+            args.yellow_min_area,
+            args.yellow_min_circularity,
+            args.yellow_roi_size,
         )
         camera_names = [state.name for state in camera_states]
         write_acquisition_csv(args.acq_csv, acquisition_rows, camera_names)

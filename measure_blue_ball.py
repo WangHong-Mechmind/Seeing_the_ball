@@ -1,16 +1,16 @@
 #!/usr/bin/python
 # -*- coding:utf-8 -*-
 """
-双大恒 USB3.0 相机：基于立体标定的蓝色圆形目标 3D 坐标与距离测量
+双大恒 USB3.0 相机：基于立体标定的黄色圆形目标 3D 坐标与距离测量
 =================================================================
 前置条件:
   - 已通过 stereo.py 完成立体标定, 生成 stereo_extrinsics_bdb5.npz
-  - 双相机视野中放置一个蓝色圆形物体(如蓝色乒乓球或蓝色底座)
+    - 双相机视野中放置一个黄色圆形物体
 
 工作流程:
   1. 加载双目内参(K1,D1,K2,D2)和外参(R,T);
   2. 计算立体校正映射, 对左右图像进行极线对齐;
-  3. 对左右图分别进行 HSV 蓝色分割, 提取最大轮廓并拟合圆心;
+    3. 对左右图分别进行 HSV 黄色分割, 提取最大轮廓并拟合圆心;
   4. 利用左右圆心像素坐标计算视差, 通过 Q 矩阵重建 3D 坐标;
   5. 实时显示左右画面、校正线、检测圆心, 并叠加 3D 距离与坐标信息。
 
@@ -53,11 +53,11 @@ WB_MER_B = 2.1094
 MER2_BRIGHTNESS_VALUE = 45   # 范围 -150~150，10~20 为轻微提亮
 
 STEREO_RESULT_NPZ = "stereo_extrinsics_bdb5.npz"
-WINDOW_NAME = "Stereo Blue Ball Measurement"
+WINDOW_NAME = "Stereo Yellow Ball Measurement"
 
-# 蓝色 HSV 阈值 (可能需根据实际光照微调)
-BLUE_LOWER = np.array([100, 100, 100])
-BLUE_UPPER = np.array([130, 255, 255])
+# 黄色 HSV 阈值 (可能需根据实际光照微调)
+YELLOW_LOWER = np.array([18, 80, 80])
+YELLOW_UPPER = np.array([40, 255, 255])
 MIN_CONTOUR_AREA = 200               # 过滤小噪点的最小面积
 TRACKING_ROI_SIZE = 400              # 基于上一帧中心的检测 ROI 边长；跟丢后下一帧回到全图检测
 # =========================================================
@@ -237,8 +237,8 @@ def get_roi_rect(img_shape, center, roi_size):
     return x1, y1, x2, y2
 
 
-def detect_blue_center(img, state=None, roi_size=TRACKING_ROI_SIZE):
-    """检测蓝色色块；有上一帧中心时优先在 ROI 内检测，失败则下一帧回到全图。"""
+def detect_yellow_center(img, state=None, roi_size=TRACKING_ROI_SIZE):
+    """检测黄色色块；有上一帧中心时优先在 ROI 内检测，失败则下一帧回到全图。"""
     if img is None:
         return None, None, None, None
     
@@ -257,7 +257,7 @@ def detect_blue_center(img, state=None, roi_size=TRACKING_ROI_SIZE):
         cv2.rectangle(disp, (x1, y1), (x2 - 1, y2 - 1), (255, 255, 0), 1)
 
     hsv = cv2.cvtColor(search_img, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, BLUE_LOWER, BLUE_UPPER)
+    mask = cv2.inRange(hsv, YELLOW_LOWER, YELLOW_UPPER)
     
     # 形态学去噪
     kernel = np.ones((5, 5), np.uint8)
@@ -390,9 +390,9 @@ def run_measurement(camera_states, args, params):
             rect_l = cv2.remap(img_l, left_map1, left_map2, cv2.INTER_LINEAR)
             rect_r = cv2.remap(img_r, right_map1, right_map2, cv2.INTER_LINEAR)
 
-            # 2. 蓝色圆检测
-            cx_l, cy_l, r_l, disp_l = detect_blue_center(rect_l, left_detection_state)
-            cx_r, cy_r, r_r, disp_r = detect_blue_center(rect_r, right_detection_state)
+            # 2. 黄色圆检测
+            cx_l, cy_l, r_l, disp_l = detect_yellow_center(rect_l, left_detection_state)
+            cx_r, cy_r, r_r, disp_r = detect_yellow_center(rect_r, right_detection_state)
 
             # 3. 画极线验证对齐
             for y in range(0, image_size[1], 40):
@@ -429,7 +429,7 @@ def run_measurement(camera_states, args, params):
                 else:
                     cv2.putText(canvas, "Disparity <= 0, too close!", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
             else:
-                cv2.putText(canvas, "Blue target NOT detected in both cameras", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                cv2.putText(canvas, "Yellow target NOT detected in both cameras", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
 
             cv2.imshow(WINDOW_NAME, canvas)
             if is_stop_key(poll_key()): break
@@ -442,7 +442,7 @@ def run_measurement(camera_states, args, params):
         cv2.destroyAllWindows()
 
 def parse_args():
-    p = argparse.ArgumentParser(description="双大恒相机蓝色圆形3D测量")
+    p = argparse.ArgumentParser(description="双大恒相机黄色圆形3D测量")
     p.add_argument("--fps", type=float, default=TARGET_FPS, help="预览帧率")
     p.add_argument("--npz", default=STEREO_RESULT_NPZ, help="stereo.py 生成的标定文件")
     args = p.parse_args()
