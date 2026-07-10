@@ -43,6 +43,8 @@ GAIN_DB = 23.0
 GET_IMAGE_TIMEOUT_MS = 1000
 ACQ_BUFFER_NUM = 3
 STREAM_BUFFER_MODE = "oldest_first_overwrite"
+STREAM_TRANSFER_SIZE = None
+STREAM_TRANSFER_URB = None
 
 # ======================== 两台相机独立白平衡参数 ========================
 WB_MER2_R = 1.9414
@@ -61,8 +63,8 @@ PERIOD_SEC = 0.010
 TEST_FRAME_COUNT = 3000
 ACQ_CSV_FILE = "dual_camera_10ms_acquisition.csv"
 PAIR_CSV_FILE = "dual_camera_10ms_pairs.csv"
-YELLOW_SCALE = 0.5
-YELLOW_MIN_AREA = 80.0
+YELLOW_SCALE = 0.25
+YELLOW_MIN_AREA = 20.0
 YELLOW_MIN_CIRCULARITY = 0.55
 YELLOW_ROI_SIZE = 400
 WARMUP_PAIR_COUNT = 3
@@ -110,6 +112,12 @@ def parse_args():
     parser.add_argument("--stream-buffer-mode", choices=("oldest_first", "oldest_first_overwrite", "newest_only"),
                         default=STREAM_BUFFER_MODE,
                         help="SDK buffer 取帧策略，默认 %(default)s")
+    parser.add_argument("--stream-transfer-size", type=int, default=STREAM_TRANSFER_SIZE,
+                        help="SDK USB StreamTransferSize；不传则保持 SDK 默认")
+    parser.add_argument("--stream-transfer-urb", type=int, default=STREAM_TRANSFER_URB,
+                        help="SDK USB StreamTransferNumberUrb；不传则保持 SDK 默认")
+    parser.add_argument("--camera-roi", type=int, nargs=4, metavar=("WIDTH", "HEIGHT", "OFFSET_X", "OFFSET_Y"),
+                        help="硬件采集 ROI，格式: WIDTH HEIGHT OFFSET_X OFFSET_Y；默认不裁剪")
     parser.add_argument("--scheduler-csv", "--acq-csv", dest="scheduler_csv",
                         default=ACQ_CSV_FILE,
                         help="触发调度 CSV 输出路径，--acq-csv 为兼容别名，默认 %(default)s")
@@ -129,6 +137,16 @@ def parse_args():
         parser.error("--pair-queue-size 必须大于 0")
     if args.acq_buffer_num <= 0:
         parser.error("--acq-buffer-num 必须大于 0")
+    if args.stream_transfer_size is not None and args.stream_transfer_size <= 0:
+        parser.error("--stream-transfer-size 必须大于 0")
+    if args.stream_transfer_urb is not None and args.stream_transfer_urb <= 0:
+        parser.error("--stream-transfer-urb 必须大于 0")
+    if args.camera_roi is not None:
+        width, height, offset_x, offset_y = args.camera_roi
+        if width <= 0 or height <= 0:
+            parser.error("--camera-roi 的 WIDTH/HEIGHT 必须大于 0")
+        if offset_x < 0 or offset_y < 0:
+            parser.error("--camera-roi 的 OFFSET_X/OFFSET_Y 不能小于 0")
     if not (0 < args.yellow_scale <= 1.0):
         parser.error("--yellow-scale 必须在 (0, 1] 范围内")
     if args.yellow_min_area <= 0:
@@ -170,6 +188,28 @@ def try_get_feature(owner, feature_name, default=None):
         return default
 
 
+def try_get_feature_range(owner, feature_name):
+    feature = getattr(owner, feature_name, None)
+    if feature is None:
+        return None
+    try:
+        return feature.get_range()
+    except Exception as exc:  # noqa: BLE001
+        print("[WARN] 读取 %s range 失败或不支持: %s" % (feature_name, exc))
+        return None
+
+
+def align_to_feature_range(value, feature_range, prefer_floor=True):
+    if not feature_range:
+        return int(value)
+    min_value = int(feature_range.get("min", value))
+    max_value = int(feature_range.get("max", value))
+    inc = int(feature_range.get("inc", 1)) or 1
+    value = max(min_value, min(int(value), max_value))
+    steps = (value - min_value) // inc if prefer_floor else int(round((value - min_value) / inc))
+    return max(min_value, min(max_value, min_value + steps * inc))
+
+
 def get_stream_buffer_mode_entry(mode_name):
     modes = {
         "oldest_first": gx.GxDSStreamBufferHandlingModeEntry.OLDEST_FIRST,
@@ -192,11 +232,44 @@ def set_custom_wb(camera, r_coeff, g_coeff, b_coeff):
     try_set(camera.BalanceRatio.set, b_coeff, "BalanceRatio.BLUE")
 
 
-def configure_camera(camera, model_name, acq_buffer_num, stream_buffer_mode):
+def configure_camera_roi(camera, camera_roi):
+    if camera_roi is None:
+        return None
+    target_width, target_height, target_offset_x, target_offset_y = camera_roi
+    try_set(camera.OffsetX.set, 0, "OffsetX")
+    try_set(camera.OffsetY.set, 0, "OffsetY")
+
+    width_range = try_get_feature_range(camera, "Width")
+    height_range = try_get_feature_range(camera, "Height")
+    width = align_to_feature_range(target_width, width_range, prefer_floor=True)
+    height = align_to_feature_range(target_height, height_range, prefer_floor=True)
+    try_set(camera.Width.set, width, "Width")
+    try_set(camera.Height.set, height, "Height")
+
+    offset_x_range = try_get_feature_range(camera, "OffsetX")
+    offset_y_range = try_get_feature_range(camera, "OffsetY")
+    offset_x = align_to_feature_range(target_offset_x, offset_x_range, prefer_floor=True)
+    offset_y = align_to_feature_range(target_offset_y, offset_y_range, prefer_floor=True)
+    try_set(camera.OffsetX.set, offset_x, "OffsetX")
+    try_set(camera.OffsetY.set, offset_y, "OffsetY")
+    applied = {
+        "width": int(try_get_feature(camera, "Width", width)),
+        "height": int(try_get_feature(camera, "Height", height)),
+        "offset_x": int(try_get_feature(camera, "OffsetX", offset_x)),
+        "offset_y": int(try_get_feature(camera, "OffsetY", offset_y)),
+    }
+    print("[INFO] 硬件 ROI: %dx%d offset=(%d,%d)" % (
+        applied["width"], applied["height"], applied["offset_x"], applied["offset_y"]))
+    return applied
+
+
+def configure_camera(camera, model_name, acq_buffer_num, stream_buffer_mode,
+                     stream_transfer_size=None, stream_transfer_urb=None, camera_roi=None):
     try_set(camera.AcquisitionMode.set, gx.GxAcquisitionModeEntry.CONTINUOUS, "AcquisitionMode")
     try_set(camera.DeviceLinkThroughputLimitMode.set, gx.GxSwitchEntry.OFF,
             "DeviceLinkThroughputLimitMode")
     try_set(camera.PixelFormat.set, gx.GxPixelFormatEntry.BAYER_RG8, "PixelFormat")
+    configure_camera_roi(camera, camera_roi)
     try_set(camera.TriggerMode.set, gx.GxSwitchEntry.ON, "TriggerMode")
     try_set(camera.TriggerSource.set, gx.GxTriggerSourceEntry.SOFTWARE, "TriggerSource")
     try_set(camera.AcquisitionFrameRateMode.set, gx.GxSwitchEntry.OFF, "AcquisitionFrameRateMode")
@@ -218,6 +291,10 @@ def configure_camera(camera, model_name, acq_buffer_num, stream_buffer_mode):
 
     stream = camera.data_stream[0]
     try_set_feature(stream, "StreamBufferHandlingMode", get_stream_buffer_mode_entry(stream_buffer_mode))
+    if stream_transfer_size is not None:
+        try_set_feature(stream, "StreamTransferSize", stream_transfer_size)
+    if stream_transfer_urb is not None:
+        try_set_feature(stream, "StreamTransferNumberUrb", stream_transfer_urb)
     return (
         float(try_get_feature(camera, "ExposureTime", EXPOSURE_TIME_US)),
         try_get_feature(camera, "TimestampTickFrequency"),
@@ -258,10 +335,12 @@ def open_target_cameras(device_manager):
     return opened
 
 
-def start_cameras(camera_states, acq_buffer_num, stream_buffer_mode):
+def start_cameras(camera_states, acq_buffer_num, stream_buffer_mode,
+                  stream_transfer_size=None, stream_transfer_urb=None, camera_roi=None):
     for state in camera_states:
         exposure_time_us, timestamp_tick_frequency = configure_camera(
-            state.camera, state.model or state.name, acq_buffer_num, stream_buffer_mode)
+            state.camera, state.model or state.name, acq_buffer_num, stream_buffer_mode,
+            stream_transfer_size, stream_transfer_urb, camera_roi)
         state.exposure_time_us = exposure_time_us
         state.timestamp_tick_frequency = timestamp_tick_frequency
     for state in camera_states:
@@ -497,10 +576,13 @@ def grab_worker(state, frame_count, period_sec, frame_queue, stop_event, detect_
             "raw_dq_wait_ms": (received_ns - dq_start_ns) / 1_000_000.0,
             "receive_period_ms": receive_period_ms,
             "camera_timestamp_period_ms": camera_timestamp_period_ms,
+            "yellow_detect_ms": "",
+            "buffer_hold_after_receive_ms": "",
         }
         yellow_result = {"found": "", "count": "", "cx": "", "cy": "", "radius": "", "area": "", "circularity": "", "roi_used": ""}
         try:
             if detect_yellow_enabled:
+                detect_start_ns = time.perf_counter_ns()
                 if ok:
                     yellow_result = detect_yellow_circle(
                         image_source, width, height, yellow_scale, yellow_min_area,
@@ -508,11 +590,13 @@ def grab_worker(state, frame_count, period_sec, frame_queue, stop_event, detect_
                         state.software_brightness)
                 else:
                     yellow_state.center = None
+                timing_result["yellow_detect_ms"] = (time.perf_counter_ns() - detect_start_ns) / 1_000_000.0
         finally:
             release_buffer(device_handle, buffer_ptr)
+            timing_result["buffer_hold_after_receive_ms"] = (time.perf_counter_ns() - received_ns) / 1_000_000.0
         frame_queue.put((camera_name, int(frame_id) if frame_id is not None else None, ok,
                          dq_start_ns, received_ns, timestamp, width, height, error, yellow_result,
-                 timing_result, received_count))
+                         timing_result, received_count))
         received_count += 1
 
 
@@ -684,6 +768,20 @@ def print_frame_id_summary(rows):
         print("frame_id - 左相机触发序号: %s" % ", ".join(str(delta) for delta in deltas[:8]))
 
 
+def print_yellow_summary(rows, camera_names):
+    if not rows:
+        print("黄色检测: 无有效统计数据")
+        return
+    left_found = [bool(row["left_yellow"].get("found")) for row in rows]
+    right_found = [bool(row["right_yellow"].get("found")) for row in rows]
+    both_found = [left and right for left, right in zip(left_found, right_found)]
+    total = len(rows)
+    print("黄色检测成功率: %s=%d/%d(%.1f%%)  %s=%d/%d(%.1f%%)  双目=%d/%d(%.1f%%)" % (
+        camera_names[0], sum(left_found), total, sum(left_found) * 100.0 / total,
+        camera_names[1], sum(right_found), total, sum(right_found) * 100.0 / total,
+        sum(both_found), total, sum(both_found) * 100.0 / total))
+
+
 def wait_queue_drained(work_queue, timeout_sec):
     deadline = time.perf_counter() + timeout_sec
     while work_queue.unfinished_tasks > 0 and time.perf_counter() < deadline:
@@ -722,6 +820,8 @@ def write_pair_csv(path, rows, camera_names):
                 "%s_trigger_end_to_receive_ms" % name,
                 "%s_trigger_send_duration_ms" % name,
                 "%s_raw_dq_wait_ms" % name,
+                "%s_yellow_detect_ms" % name,
+                "%s_buffer_hold_after_receive_ms" % name,
                 "%s_frame_age_cycles" % name,
                 "%s_receive_period_ms" % name,
                 "%s_camera_timestamp_period_ms" % name,
@@ -754,6 +854,8 @@ def write_pair_csv(path, rows, camera_names):
                     format_ms(timing.get("trigger_end_to_receive_ms")),
                     format_ms(timing.get("trigger_send_duration_ms")),
                     format_ms(timing.get("raw_dq_wait_ms")),
+                    format_ms(timing.get("yellow_detect_ms")),
+                    format_ms(timing.get("buffer_hold_after_receive_ms")),
                     format_ms(timing.get("frame_age_cycles")),
                     format_ms(timing.get("receive_period_ms")),
                     format_ms(timing.get("camera_timestamp_period_ms")),
@@ -772,7 +874,8 @@ def main():
     camera_states = []
     try:
         camera_states = open_target_cameras(device_manager)
-        start_cameras(camera_states, args.acq_buffer_num, args.stream_buffer_mode)
+        start_cameras(camera_states, args.acq_buffer_num, args.stream_buffer_mode,
+                      args.stream_transfer_size, args.stream_transfer_urb, args.camera_roi)
         camera_names = [state.name for state in camera_states]
         start_time_ns = time.perf_counter_ns() + 300_000_000
 
@@ -810,6 +913,17 @@ def main():
         print("\n开始 10ms 流水线测试：周期 %.3f ms，触发数 %d，曝光 %.1f us" % (
             args.period * 1000.0, args.frames, EXPOSURE_TIME_US))
         print("SDK buffer 数量 %d，buffer 策略 %s" % (args.acq_buffer_num, args.stream_buffer_mode))
+        if args.stream_transfer_size is not None or args.stream_transfer_urb is not None:
+            print("USB 流传输参数: StreamTransferSize=%s  StreamTransferNumberUrb=%s" % (
+                args.stream_transfer_size if args.stream_transfer_size is not None else "SDK默认",
+                args.stream_transfer_urb if args.stream_transfer_urb is not None else "SDK默认"))
+        if args.camera_roi is not None:
+            print("硬件 ROI 请求: width=%d height=%d offset_x=%d offset_y=%d" % tuple(args.camera_roi))
+            print("注意：硬件 ROI 会改变像素坐标原点；后续双目 3D 解算需同步处理 ROI offset/标定参数。")
+        if args.detect_yellow_circle:
+            print("黄色检测: scale=%.3f min_area=%.1f min_circularity=%.2f tracking_roi=%dx%d" % (
+                args.yellow_scale, args.yellow_min_area, args.yellow_min_circularity,
+                args.yellow_roi_size, args.yellow_roi_size))
         print("触发线程不等待图像；取图线程持续 raw_dq；按 frame_id 配对。\n")
 
         trigger_scheduler(args.frames, args.period, start_time_ns, list(tick_queues.values()), trigger_stop_event,
@@ -854,6 +968,14 @@ def main():
                      if row["left_timing"]["raw_dq_wait_ms"] != ""]
         right_raw_dq_waits = [row["right_timing"]["raw_dq_wait_ms"] for row in stats_rows
                       if row["right_timing"]["raw_dq_wait_ms"] != ""]
+        left_yellow_detects = [row["left_timing"]["yellow_detect_ms"] for row in stats_rows
+                 if row["left_timing"].get("yellow_detect_ms") != ""]
+        right_yellow_detects = [row["right_timing"]["yellow_detect_ms"] for row in stats_rows
+                  if row["right_timing"].get("yellow_detect_ms") != ""]
+        left_buffer_holds = [row["left_timing"]["buffer_hold_after_receive_ms"] for row in stats_rows
+                 if row["left_timing"].get("buffer_hold_after_receive_ms") != ""]
+        right_buffer_holds = [row["right_timing"]["buffer_hold_after_receive_ms"] for row in stats_rows
+                  if row["right_timing"].get("buffer_hold_after_receive_ms") != ""]
         left_frame_age_cycles = [row["left_timing"]["frame_age_cycles"] for row in stats_rows
                      if row["left_timing"]["frame_age_cycles"] != ""]
         right_frame_age_cycles = [row["right_timing"]["frame_age_cycles"] for row in stats_rows
@@ -862,6 +984,12 @@ def main():
                                   if row["left_timing"]["camera_timestamp_period_ms"] != ""]
         right_timestamp_periods = [row["right_timing"]["camera_timestamp_period_ms"] for row in stats_rows
                                    if row["right_timing"]["camera_timestamp_period_ms"] != ""]
+        position_disparities = [row["position_disparity_px"] for row in stats_rows
+                    if row["position_disparity_px"] != ""]
+        position_center_ys = [row["position_center_y_px"] for row in stats_rows
+                      if row["position_center_y_px"] != ""]
+        position_radii = [row["position_average_radius_px"] for row in stats_rows
+                  if row["position_average_radius_px"] != ""]
 
         print("\n========== 10ms 流水线测试统计 ==========")
         print("触发数: %d" % args.frames)
@@ -879,12 +1007,21 @@ def main():
         print_summary(right_transfer_delays, "%s 估算曝光后传输/排队耗时" % camera_names[1])
         print_summary(left_raw_dq_waits, "%s raw_dq 等待耗时" % camera_names[0])
         print_summary(right_raw_dq_waits, "%s raw_dq 等待耗时" % camera_names[1])
+        print_summary(left_yellow_detects, "%s 黄色检测耗时" % camera_names[0])
+        print_summary(right_yellow_detects, "%s 黄色检测耗时" % camera_names[1])
+        print_summary(left_buffer_holds, "%s 收图后持有 SDK buffer 耗时" % camera_names[0])
+        print_summary(right_buffer_holds, "%s 收图后持有 SDK buffer 耗时" % camera_names[1])
         print_summary(left_frame_age_cycles, "%s 帧年龄(触发到收图/周期)" % camera_names[0], "cycles")
         print_summary(right_frame_age_cycles, "%s 帧年龄(触发到收图/周期)" % camera_names[1], "cycles")
         print_summary(left_receive_periods, "%s 主机收图周期" % camera_names[0])
         print_summary(right_receive_periods, "%s 主机收图周期" % camera_names[1])
         print_summary(left_timestamp_periods, "%s 相机 timestamp 周期" % camera_names[0])
         print_summary(right_timestamp_periods, "%s 相机 timestamp 周期" % camera_names[1])
+        if args.detect_yellow_circle:
+            print_yellow_summary(stats_rows, camera_names)
+            print_summary(position_disparities, "黄色目标视差")
+            print_summary(position_center_ys, "黄色目标中心 Y")
+            print_summary(position_radii, "黄色目标平均半径")
         print("调度 CSV: %s" % args.scheduler_csv)
         print("配对 CSV: %s" % args.pair_csv)
         print("========================================")
