@@ -56,7 +56,9 @@ TEST_FRAME_COUNT = 1000
 ACQUIRE_METHOD = "raw_dq"       # raw_dq 或 get_image
 ACQ_CSV_FILE = "dual_camera_60hz_acquisition.csv"
 PROC_CSV_FILE = "dual_camera_60hz_processing.csv"
-YELLOW_SCALE = 0.5               # 在半分辨率伪 RGB 基础上继续缩放，越小越快
+YELLOW_SCALE = 0.5
+
+               # 在半分辨率伪 RGB 基础上继续缩放，越小越快
 YELLOW_MIN_AREA = 80.0           # 缩放后图像中的最小黄色区域面积
 YELLOW_MIN_CIRCULARITY = 0.55    # 4*pi*area/perimeter^2
 YELLOW_ROI_SIZE = 400            # 上一帧中心周围的 ROI 边长；跟丢后下一帧回到全图
