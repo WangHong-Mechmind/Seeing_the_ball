@@ -42,7 +42,7 @@ import gxipy as gx
 # ======================== 可调参数 ========================
 TARGET_MODELS = ("MER2-301-125U3C", "MER-301-125U3C")
 
-EXPOSURE_TIME_US = 10000.0          # 曝光
+EXPOSURE_TIME_US = 5000.0          # 曝光
 GAIN_DB = 24.0                       # 增益
 GET_IMAGE_TIMEOUT_MS = 1000
 ACQ_BUFFER_NUM = 5
@@ -56,6 +56,8 @@ BDB5_SPACING_MM = 20.0
 BDB5_PATTERN_SIZE = (BDB5_DOTS_PER_ROW, BDB5_ROWS)
 
 MIN_CALIBRATION_PAIRS = 15           # 最少样本对数(触发进度评估的阈值)
+AUTO_CAPTURE_INTERVAL_SEC = 0.5      # 自动模式下两次保存样本的最小间隔
+AUTO_STABLE_COUNT = 3                # 连续多少次“较稳定”后自动完成标定
 
 # 单目内参文件 (顺序对应 TARGET_MODELS), 可用命令行覆盖
 INTRINSIC_FILES_NPZ = (
@@ -107,11 +109,23 @@ def parse_args():
                    help="第 2 台相机(右)内参 npz 文件")
     p.add_argument("--out-npz", default=STEREO_RESULT_NPZ)
     p.add_argument("--out-yaml", default=STEREO_RESULT_YAML)
+    p.add_argument("--auto", action="store_true",
+                   help="自动检测并保存有效样本；连续稳定后自动完成标定并保存")
+    p.add_argument("--auto-interval", type=float, default=AUTO_CAPTURE_INTERVAL_SEC,
+                   help="自动模式下两次保存样本的最小间隔(秒), 默认 %(default)s")
+    p.add_argument("--auto-stable-count", type=int, default=AUTO_STABLE_COUNT,
+                   help="连续多少次进度为较稳定后自动完成标定, 默认 %(default)s")
+    p.add_argument("--auto-exit", action="store_true",
+                   help="自动标定保存完成后直接退出程序")
     args = p.parse_args()
     if args.fps <= 0:
         p.error("--fps 必须大于 0")
     if args.min_pairs < 5:
         p.error("--min-pairs 至少 5")
+    if args.auto_interval <= 0:
+        p.error("--auto-interval 必须大于 0")
+    if args.auto_stable_count <= 0:
+        p.error("--auto-stable-count 必须大于 0")
     return args
 
 
@@ -391,6 +405,47 @@ def save_stereo_result(rms, R, T, E, F, image_size, n,
     fs.release()
 
 
+def finalize_stereo_calibration(obj_pts, l_pts, r_pts, left_st, right_st,
+                                image_size, out_npz, out_yaml, mode_name="手动"):
+    print("\n========== %s立体标定中 ==========" % mode_name)
+    rms, R, T, E, F = stereo_calibrate(
+        obj_pts, l_pts, r_pts,
+        left_st.camera_matrix, left_st.dist_coeffs,
+        right_st.camera_matrix, right_st.dist_coeffs,
+        image_size)
+    mean_err, max_err = compute_epipolar_error(F, l_pts, r_pts)
+
+    R1, R2, P1, P2, _Q, _, _ = cv2.stereoRectify(
+        left_st.camera_matrix, left_st.dist_coeffs,
+        right_st.camera_matrix, right_st.dist_coeffs,
+        image_size, R, T, alpha=0.0)
+    left_map1, left_map2 = cv2.initUndistortRectifyMap(
+        left_st.camera_matrix, left_st.dist_coeffs,
+        R1, P1, image_size, cv2.CV_16SC2)
+    right_map1, right_map2 = cv2.initUndistortRectifyMap(
+        right_st.camera_matrix, right_st.dist_coeffs,
+        R2, P2, image_size, cv2.CV_16SC2)
+
+    save_stereo_result(
+        rms, R, T, E, F, image_size, len(obj_pts),
+        left_st.camera_matrix, left_st.dist_coeffs,
+        right_st.camera_matrix, right_st.dist_coeffs,
+        out_npz, out_yaml)
+
+    print("样本对数      : %d" % len(obj_pts))
+    print("RMS (stereo)  : %.6f" % rms)
+    print("极线平均误差  : %.4f pixel" % mean_err)
+    print("极线最大误差  : %.4f pixel" % max_err)
+    print("旋转矩阵 R (left -> right):")
+    print(np.array2string(R, precision=6, suppress_small=False))
+    print("平移向量 T (left -> right, mm):")
+    print(np.array2string(T.ravel(), precision=6, suppress_small=False))
+    print("基线长度 |T|  : %.3f mm" % float(np.linalg.norm(T)))
+    print("结果已保存    : %s , %s" % (out_npz, out_yaml))
+    print("按 r 查看校正视图(极线应水平对齐), 按 q 退出\n")
+    return R, T, left_map1, left_map2, right_map1, right_map2
+
+
 # ======================== 进度评估 (借鉴 main.py) ========================
 def rotmat_to_angle_deg(R):
     """计算旋转矩阵对应的等效旋转角度(度)。"""
@@ -535,6 +590,9 @@ def run_stereo_calibration(camera_states, args):
     prev_R = None
     prev_T = None
     progress_status = "WAITING %d PAIRS" % args.min_pairs
+    stable_progress_count = 0
+    last_auto_capture_time = 0.0
+    auto_finished = False
 
     last_message = "MOVE BDB-5 BOARD, PRESS S TO CAPTURE"
     last_pair_found = False
@@ -542,6 +600,10 @@ def run_stereo_calibration(camera_states, args):
     print("\n开始双目外参标定")
     print("按键: s=保存当前帧对  d=撤销上一对  k=执行立体标定  r=切换校正视图  q/ESC=退出")
     print("建议采集 %d 对以上, 覆盖两相机共同视野内不同位置 / 角度 / 距离。\n" % args.min_pairs)
+    if args.auto:
+        last_message = "AUTO MODE: MOVE BDB-5 BOARD"
+        print("自动模式: 每 %.2f 秒尝试保存一对有效样本；%d 对后开始评估；连续 %d 次较稳定后自动保存到: %s , %s\n" % (
+            args.auto_interval, args.min_pairs, args.auto_stable_count, args.out_npz, args.out_yaml))
 
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     next_trigger_time = time.perf_counter()
@@ -623,7 +685,8 @@ def run_stereo_calibration(camera_states, args):
                         (0, 255, 0) if last_pair_found else (0, 0, 255), 2)
             cv2.putText(canvas, "L=%s  R=%s" % (names[0], names[1]),
                         (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
-            cv2.putText(canvas, "s:save d:undo k:calib r:rectify q:quit",
+            control_text = "auto:on s:save d:undo k:calib r:rectify q:quit" if args.auto else "s:save d:undo k:calib r:rectify q:quit"
+            cv2.putText(canvas, control_text,
                         (10, 115), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
             
             # 在画面上显示进度评估状态
@@ -636,8 +699,16 @@ def run_stereo_calibration(camera_states, args):
             if is_stop_key(key):
                 break
 
+            auto_should_capture = False
+            if args.auto and not auto_finished and key is None:
+                capture_time = time.perf_counter()
+                if capture_time - last_auto_capture_time >= args.auto_interval:
+                    last_auto_capture_time = capture_time
+                    auto_should_capture = True
+
             # ---- 保存样本对 ----
-            if key == CAPTURE_KEY:
+            if key == CAPTURE_KEY or auto_should_capture:
+                capture_mode = "AUTO" if auto_should_capture else "MANUAL"
                 found_l, centers_l, _ = find_bdb5_circles(img_l, detector)
                 found_r, centers_r, _ = find_bdb5_circles(img_r, detector)
                 if found_l and found_r:
@@ -645,17 +716,35 @@ def run_stereo_calibration(camera_states, args):
                     l_pts.append(centers_l.astype(np.float32).copy())
                     r_pts.append(centers_r.astype(np.float32).copy())
                     last_pair_found = True
-                    last_message = "SAVED PAIR #%d" % len(obj_pts)
-                    print("[OK] 保存第 %d 对样本 (L=%d dots, R=%d dots)" %
-                          (len(obj_pts), len(centers_l), len(centers_r)))
+                    last_message = "%s SAVED PAIR #%d" % (capture_mode, len(obj_pts))
+                    print("[OK] %s 保存第 %d 对样本 (L=%d dots, R=%d dots)" %
+                          (capture_mode, len(obj_pts), len(centers_l), len(centers_r)))
                     
                     # --- 进度评估触发 ---
                     if len(obj_pts) >= args.min_pairs:
                         prev_R, prev_T, progress_status = evaluate_stereo_progress(
                             obj_pts, l_pts, r_pts, left_st, right_st, image_size, prev_R, prev_T
                         )
+                        if progress_status == "较稳定":
+                            stable_progress_count += 1
+                            progress_status = "较稳定 %d/%d" % (stable_progress_count, args.auto_stable_count)
+                        else:
+                            stable_progress_count = 0
+
+                        if args.auto and not auto_finished and stable_progress_count >= args.auto_stable_count:
+                            stereo_R, stereo_T, left_map1, left_map2, right_map1, right_map2 = finalize_stereo_calibration(
+                                obj_pts, l_pts, r_pts, left_st, right_st,
+                                image_size, args.out_npz, args.out_yaml, mode_name="自动")
+                            auto_finished = True
+                            show_rectified = True
+                            last_pair_found = True
+                            last_message = "AUTO CALIBRATION SAVED"
+                            progress_status = "AUTO SAVED"
+                            if args.auto_exit:
+                                break
                     else:
                         progress_status = "WAITING %d PAIRS" % (args.min_pairs - len(obj_pts))
+                        stable_progress_count = 0
                         
                 else:
                     last_pair_found = False
@@ -664,8 +753,9 @@ def run_stereo_calibration(camera_states, args):
                         miss += " L"
                     if not found_r:
                         miss += " R"
-                    last_message = "BOARD NOT DETECTED IN%s" % miss
-                    print("[WARN] 检测失败:%s" % miss)
+                    last_message = "%s BOARD NOT DETECTED IN%s" % (capture_mode, miss)
+                    if capture_mode == "MANUAL":
+                        print("[WARN] 检测失败:%s" % miss)
 
             # ---- 撤销 ----
             elif key == UNDO_KEY:
@@ -680,8 +770,10 @@ def run_stereo_calibration(camera_states, args):
                     if len(obj_pts) < args.min_pairs:
                         prev_R = None
                         prev_T = None
+                        stable_progress_count = 0
                         progress_status = "WAITING %d PAIRS" % (args.min_pairs - len(obj_pts))
                     else:
+                        stable_progress_count = 0
                         progress_status = "RESET, CAPTURE NEXT TO RE-EVALUATE"
                 else:
                     print("[WARN] 没有可撤销的样本")
@@ -691,44 +783,9 @@ def run_stereo_calibration(camera_states, args):
                 if len(obj_pts) < args.min_pairs:
                     print("[WARN] 样本不足: 当前 %d, 至少 %d" % (len(obj_pts), args.min_pairs))
                 else:
-                    print("\n========== 立体标定中 ==========")
-                    rms, R, T, E, F = stereo_calibrate(
-                        obj_pts, l_pts, r_pts,
-                        left_st.camera_matrix, left_st.dist_coeffs,
-                        right_st.camera_matrix, right_st.dist_coeffs,
-                        image_size)
-                    mean_err, max_err = compute_epipolar_error(F, l_pts, r_pts)
-                    stereo_R, stereo_T = R, T
-
-                    # 计算立体校正映射
-                    R1, R2, P1, P2, Q, _, _ = cv2.stereoRectify(
-                        left_st.camera_matrix, left_st.dist_coeffs,
-                        right_st.camera_matrix, right_st.dist_coeffs,
-                        image_size, R, T, alpha=0.0)
-                    left_map1, left_map2 = cv2.initUndistortRectifyMap(
-                        left_st.camera_matrix, left_st.dist_coeffs,
-                        R1, P1, image_size, cv2.CV_16SC2)
-                    right_map1, right_map2 = cv2.initUndistortRectifyMap(
-                        right_st.camera_matrix, right_st.dist_coeffs,
-                        R2, P2, image_size, cv2.CV_16SC2)
-
-                    save_stereo_result(
-                        rms, R, T, E, F, image_size, len(obj_pts),
-                        left_st.camera_matrix, left_st.dist_coeffs,
-                        right_st.camera_matrix, right_st.dist_coeffs,
-                        args.out_npz, args.out_yaml)
-
-                    print("样本对数      : %d" % len(obj_pts))
-                    print("RMS (stereo)  : %.6f" % rms)
-                    print("极线平均误差  : %.4f pixel" % mean_err)
-                    print("极线最大误差  : %.4f pixel" % max_err)
-                    print("旋转矩阵 R (left -> right):")
-                    print(np.array2string(R, precision=6, suppress_small=False))
-                    print("平移向量 T (left -> right, mm):")
-                    print(np.array2string(T.ravel(), precision=6, suppress_small=False))
-                    print("基线长度 |T|  : %.3f mm" % float(np.linalg.norm(T)))
-                    print("结果已保存    : %s , %s" % (args.out_npz, args.out_yaml))
-                    print("按 r 查看校正视图(极线应水平对齐), 按 q 退出\n")
+                    stereo_R, stereo_T, left_map1, left_map2, right_map1, right_map2 = finalize_stereo_calibration(
+                        obj_pts, l_pts, r_pts, left_st, right_st,
+                        image_size, args.out_npz, args.out_yaml, mode_name="手动")
 
             # ---- 切换校正视图 ----
             elif key == RECTIFY_KEY:
