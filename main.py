@@ -8,6 +8,8 @@
 样本足够后按 k 计算相机内参和畸变参数，按 q 或 ESC 退出。
 """
 
+import argparse
+import os
 import time
 
 try:
@@ -38,10 +40,78 @@ CALIBRATE_KEY = "k"            # 开始计算标定结果
 UNDO_KEY = "d"                 # 删除最后一张样本
 STOP_KEY = "q"                 # 按这个键中断采集
 BDB5_PATTERN_SIZE = (BDB5_DOTS_PER_ROW, BDB5_ROWS)
-CALIBRATION_RESULT_NPZ = "MER-301-125U3C_calibration_bdb5.npz"
-CALIBRATION_RESULT_YAML = "MER-301-125U3C_calibration_bdb5.yaml"
+CALIBRATION_RESULT_SUFFIX = "calibration_bdb5"
 WINDOW_NAME = "BDB-5 Camera Calibration"
 # ----------------------------------------------------------
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="大恒 USB3.0 相机 BDB-5 单目标定")
+    parser.add_argument("--model", default=None,
+                        help="按相机型号前缀选择相机，例如 MER2-301-125U3C")
+    parser.add_argument("--sn", default=None,
+                        help="按相机序列号选择相机；指定后优先于 --index/--model")
+    parser.add_argument("--index", default=None,
+                        help="按 Galaxy 枚举 index 选择相机；优先级低于 --sn，高于 --model")
+    parser.add_argument("--out-prefix", default=None,
+                        help="输出文件前缀；不含扩展名，例如 MER2-301-125U3C_calibration_bdb5")
+    parser.add_argument("--out-npz", default=None,
+                        help="标定 npz 输出路径；不传则按相机型号自动生成")
+    parser.add_argument("--out-yaml", default=None,
+                        help="标定 yaml 输出路径；不传则按相机型号自动生成")
+    return parser.parse_args()
+
+
+def sanitize_filename(value):
+    text = str(value or "camera").strip()
+    cleaned = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in text)
+    return cleaned or "camera"
+
+
+def replace_extension(path, extension):
+    root, _ = os.path.splitext(path)
+    return root + extension
+
+
+def select_device(dev_info_list, args):
+    if args.sn:
+        for info in dev_info_list:
+            if str(info.get("sn")) == str(args.sn):
+                return info
+        raise RuntimeError("未找到 SN=%s 的 USB3.0 相机" % args.sn)
+
+    if args.index is not None:
+        for info in dev_info_list:
+            if str(info.get("index")) == str(args.index):
+                return info
+        raise RuntimeError("未找到 index=%s 的 USB3.0 相机" % args.index)
+
+    if args.model:
+        for info in dev_info_list:
+            model_name = info.get("model_name") or ""
+            if model_name.startswith(args.model):
+                return info
+        raise RuntimeError("未找到型号前缀为 %s 的 USB3.0 相机" % args.model)
+
+    return dev_info_list[0]
+
+
+def build_output_paths(args, camera_info):
+    model_name = camera_info.get("model_name") or camera_info.get("sn") or "camera"
+    default_prefix = "%s_%s" % (sanitize_filename(model_name), CALIBRATION_RESULT_SUFFIX)
+    prefix = args.out_prefix or default_prefix
+
+    npz_path = args.out_npz
+    yaml_path = args.out_yaml
+    if npz_path is None and yaml_path is None:
+        npz_path = prefix + ".npz"
+        yaml_path = prefix + ".yaml"
+    elif npz_path is None:
+        npz_path = replace_extension(yaml_path, ".npz")
+    elif yaml_path is None:
+        yaml_path = replace_extension(npz_path, ".yaml")
+
+    return npz_path, yaml_path
 
 
 def try_set(feature_setter, value, name):
@@ -383,11 +453,11 @@ def show_calibration_progress(current_result, previous_result, sample_count):
         progress, max_rel_change * 100.0, rms)
 
 
-def save_calibration(result, image_size, sample_count):
+def save_calibration(result, image_size, sample_count, npz_path, yaml_path):
     rms, mean_error, camera_matrix, dist_coeffs, rvecs, tvecs = result
 
     np.savez(
-        CALIBRATION_RESULT_NPZ,
+        npz_path,
         camera_matrix=camera_matrix,
         dist_coeffs=dist_coeffs,
         rms=np.array([rms], dtype=np.float64),
@@ -402,7 +472,7 @@ def save_calibration(result, image_size, sample_count):
         tvecs=np.array(tvecs, dtype=np.float64),
     )
 
-    storage = cv2.FileStorage(CALIBRATION_RESULT_YAML, cv2.FILE_STORAGE_WRITE)
+    storage = cv2.FileStorage(yaml_path, cv2.FILE_STORAGE_WRITE)
     storage.write("camera_matrix", camera_matrix)
     storage.write("dist_coeffs", dist_coeffs)
     storage.write("rms", float(rms))
@@ -421,11 +491,12 @@ def save_calibration(result, image_size, sample_count):
     print("平均重投影误差: %.6f pixel" % mean_error)
     print("相机内参矩阵 camera_matrix:\n%s" % camera_matrix)
     print("畸变参数 dist_coeffs:\n%s" % dist_coeffs.ravel())
-    print("结果已保存: %s, %s" % (CALIBRATION_RESULT_NPZ, CALIBRATION_RESULT_YAML))
+    print("结果已保存: %s, %s" % (npz_path, yaml_path))
     print("==============================\n")
 
 
 def main():
+    args = parse_args()
     device_manager = gx.DeviceManager()
 
     # 只枚举 USB3.0(U3V) 相机，避免误连 GigE / 3D 相机(如 Mech-Eye)
@@ -439,8 +510,15 @@ def main():
         print("  index=%s  model=%s  sn=%s" % (
             info.get("index"), info.get("model_name"), info.get("sn")))
 
-    target = dev_info_list[0]
+    try:
+        target = select_device(dev_info_list, args)
+    except RuntimeError as exc:
+        print("[ERROR] %s" % exc)
+        return
+
+    npz_path, yaml_path = build_output_paths(args, target)
     print("打开: model=%s  sn=%s" % (target.get("model_name"), target.get("sn")))
+    print("本次标定结果将保存到: %s, %s" % (npz_path, yaml_path))
     cam = device_manager.open_device_by_sn(target.get("sn"))
 
     try:
@@ -578,7 +656,7 @@ def main():
                     continue
                 result = calibrate_camera(object_points_list, image_points_list, image_size)
                 if result is not None:
-                    save_calibration(result, image_size, len(image_points_list))
+                    save_calibration(result, image_size, len(image_points_list), npz_path, yaml_path)
 
         print("采集结束，共取得 %d 帧，失败 %d 次，有效标定样本 %d 张。" % (
             frame_count, fail_count, len(image_points_list)))
