@@ -56,7 +56,7 @@ BDB5_SPACING_MM = 20.0
 BDB5_PATTERN_SIZE = (BDB5_DOTS_PER_ROW, BDB5_ROWS)
 
 MIN_CALIBRATION_PAIRS = 15           # 最少样本对数(触发进度评估的阈值)
-AUTO_CAPTURE_INTERVAL_SEC = 0.5      # 自动模式下两次保存样本的最小间隔
+AUTO_CAPTURE_INTERVAL_SEC = 5.0      # 自动模式下两次保存样本的最小间隔
 AUTO_STABLE_COUNT = 3                # 连续多少次“较稳定”后自动完成标定
 
 # 单目内参文件 (顺序对应 TARGET_MODELS), 可用命令行覆盖
@@ -77,8 +77,8 @@ STOP_KEY = "q"
 WINDOW_NAME = "Stereo Extrinsic Calibration (BDB-5)"
 
 # 收敛判定阈值
-CONVERGENCE_GOOD_ANGLE = 0.5         # 度
-CONVERGENCE_GOOD_T_REL = 1.0         # 百分比 (%)
+CONVERGENCE_GOOD_ANGLE = 0.35        # 度
+CONVERGENCE_GOOD_T_REL = 0.7         # 百分比 (%)
 CONVERGENCE_BAD_ANGLE = 2.0          # 度
 CONVERGENCE_BAD_T_REL = 5.0          # 百分比 (%)
 # =========================================================
